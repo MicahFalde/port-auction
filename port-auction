@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""port-auction — report what's actually happening on a local TCP port."""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+
+USAGE = """\
+port-auction — find out what's actually holding a local TCP port.
+
+Usage:
+  port-auction <port|host:port|url> [--json]
+  port-auction --help
+
+Examples:
+  port-auction 3000
+  port-auction localhost:3000
+  port-auction http://127.0.0.1:8080
+  port-auction 3000 --json
+
+Options:
+  --json      Print machine-readable JSON instead of text.
+  -h, --help  Show this help and exit."""
+
+
+def parse_port(argv):
+    """Return (port_int, json_flag) or sys.exit(2)."""
+    args = argv[1:]
+    if "-h" in args or "--help" in args:
+        print(USAGE)
+        sys.exit(0)
+    json_flag = "--json" in args
+    if json_flag:
+        args.remove("--json")
+    if not args:
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)
+    raw = args[-1]
+    port = extract_port(raw)
+    if port is None:
+        print(f"Error: cannot extract a valid port from {raw!r}", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)
+    return port, json_flag
+
+
+def extract_port(raw):
+    """Extract port number from a string like '3000', 'localhost:3000', 'http://host:8080'."""
+    raw = raw.strip()
+    # Strip scheme if present
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    # Remove any path
+    raw = raw.split("/", 1)[0]
+    # Remove trailing port-range or brackets
+    raw = raw.rstrip("]")
+    # hostname:port
+    if ":" in raw:
+        parts = raw.rsplit(":", 1)
+        host_part, port_part = parts[0], parts[1]
+        # Could be IPv6 like [::1]:3000 — strip brackets
+        host_part = host_part.strip("[]")
+        if host_part == "" or not port_part:
+            return None
+    else:
+        port_part = raw
+    try:
+        port = int(port_part)
+    except ValueError:
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    return port
+
+
+def query_lsof(port):
+    """Run lsof and return a list of parsed process dicts."""
+    if shutil.which("lsof") is None:
+        return {"error": "lsof is not installed on this system", "hint": "Install Xcode Command Line Tools (xcode-select --install)"}
+
+    try:
+        result = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except FileNotFoundError:
+        return {"error": "lsof command not found", "hint": "Install Xcode Command Line Tools (xcode-select --install)"}
+    except subprocess.TimeoutExpired:
+        return {"error": "lsof timed out"}
+
+    lines = result.stdout.strip().splitlines()
+    if len(lines) <= 1:
+        return {"status": "free", "message": f"Port {port} is FREE — no process is listening on it."}
+
+    holders = []
+    # Skip header line
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        proc = parse_lsof_line(line, port)
+        if proc:
+            holders.append(proc)
+
+    if not holders:
+        return {"status": "free", "message": f"Port {port} is FREE — no process is listening on it."}
+
+    # Collapse rows that are the same process+state but differ only by IP
+    # family (a listener bound to both IPv4 and IPv6 shows up as two lsof rows).
+    grouped = group_holders(holders)
+
+    # Enrich each group with the full command line from ps, once per PID.
+    cmd_cache = {}
+    for g in grouped:
+        pid = g["pid"]
+        if pid not in cmd_cache:
+            cmd_cache[pid] = get_command_line(pid) or g.get("command", "?")
+        g["command_line"] = cmd_cache[pid]
+
+    return {"status": "in_use", "port": port, "holders": grouped}
+
+
+def group_holders(holders):
+    """Merge socket rows for the same process+state that differ only by IP family.
+
+    A server listening on both IPv4 and IPv6 appears as two lsof rows; collapse
+    them into one entry that lists both families (and both addresses if they differ).
+    """
+    groups = {}
+    order = []
+    for h in holders:
+        key = (h.get("pid"), h.get("state"))
+        if key not in groups:
+            groups[key] = {
+                "pid": h.get("pid"),
+                "user": h.get("user"),
+                "command": h.get("command"),
+                "state": h.get("state"),
+                "families": [],
+                "addresses": [],
+            }
+            order.append(key)
+        g = groups[key]
+        fam = h.get("family")
+        if fam and fam not in g["families"]:
+            g["families"].append(fam)
+        addr = h.get("address")
+        if addr and addr not in g["addresses"]:
+            g["addresses"].append(addr)
+    return [groups[k] for k in order]
+
+
+def parse_lsof_line(line, port):
+    """Parse a single lsof output line into a process dict.
+
+    lsof columns (space-separated): COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+    The NAME column may contain spaces (e.g. 'TCP 127.0.0.1:49999 (LISTEN)').
+    """
+    parts = line.split()
+    if len(parts) < 9:
+        return None
+
+    proc = {
+        "pid": parts[1],
+        "user": parts[2],
+    }
+
+    # Process name / command
+    proc["command"] = parts[0]
+
+    # FD, TYPE are at fixed positions
+    proc["fd"] = parts[3] if len(parts) > 3 else ""
+    typ = parts[4] if len(parts) > 4 else ""
+    proc["type"] = typ
+
+    # STATE: look at the NAME tail for (LISTEN), (ESTABLISHED), etc.
+    # The full NAME starts at index 8 and may span multiple parts.
+    name_parts = parts[8:]
+    name_full = " ".join(name_parts)
+
+    name_upper = name_full.upper()
+    if "LISTEN" in name_upper:
+        proc["state"] = "LISTENING"
+    elif "ESTABLISHED" in name_upper:
+        proc["state"] = "ESTABLISHED"
+    else:
+        proc["state"] = "OTHER"
+
+    # IPv4 vs IPv6
+    if "IPV4" in typ.upper():
+        proc["family"] = "IPv4"
+    elif "IPV6" in typ.upper():
+        proc["family"] = "IPv6"
+    else:
+        proc["family"] = "unknown"
+
+    # Extract listen address from NAME column.
+    # NAME looks like: TCP 127.0.0.1:49999 (LISTEN)
+    # or: TCP 127.0.0.1:49999->127.0.0.1:50000 (ESTABLISHED)
+    # Strip leading protocol and (STATE) suffix.
+    addr = name_full
+    addr = re.sub(r"^(TCP|UDP)\s+", "", addr)
+    addr = re.sub(r"\s*\(.*\)$", "", addr)
+    proc["address"] = addr
+    proc["name"] = name_full
+
+    return proc
+
+
+def get_command_line(pid):
+    """Return the full command line for a PID, or None on failure."""
+    try:
+        result = subprocess.run(
+            ["ps", "-p", pid, "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    cmd = result.stdout.strip()
+    if not cmd:
+        return None
+    return cmd
+
+
+def format_human(port, result):
+    """Format result as human-readable aligned text."""
+    lines = []
+    if "error" in result:
+        lines.append(f"Error checking port {port}: {result['error']}")
+        if "hint" in result:
+            lines.append(f"Hint: {result['hint']}")
+        return "\n".join(lines)
+
+    if result["status"] == "free":
+        lines.append(f"Port {port} is FREE.")
+        lines.append(f"No process is listening on TCP port {port}.")
+        return "\n".join(lines)
+
+    # In use
+    lines.append(f"Port {port} is IN USE ({len(result['holders'])} holder(s)).")
+    lines.append("")
+    for i, h in enumerate(result["holders"]):
+        if i > 0:
+            lines.append("-" * 50)
+        pid = h.get("pid", "?")
+        user = h.get("user", "?")
+        name = h.get("command", "?")
+        state = h.get("state", "?")
+        families = ", ".join(h.get("families", [])) or "?"
+        addrs = ", ".join(h.get("addresses", [])) or "?"
+        # Align columns
+        lines.append(f"  PID       {pid}")
+        lines.append(f"  User      {user}")
+        lines.append(f"  Process   {name}")
+        lines.append(f"  Command   {h.get('command_line', '?')}")
+        lines.append(f"  State     {state}")
+        lines.append(f"  Family    {families}")
+        lines.append(f"  Address   {addrs}")
+    return "\n".join(lines)
+
+
+def main():
+    port, json_flag = parse_port(sys.argv)
+    result = query_lsof(port)
+    if json_flag:
+        output = json.dumps(result, indent=2)
+    else:
+        output = format_human(port, result)
+    print(output)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

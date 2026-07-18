@@ -1,0 +1,9 @@
+# Claude babysit-Grok orchestration scratch (not part of the tool)
+.grok-session
+.grok-task.md
+.grok-stdout.json
+.grok-coach.json
+.grok-stderr.log
+.grok-coach.stderr
+__pycache__/
+*.pyc
